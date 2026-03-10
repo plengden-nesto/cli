@@ -133,7 +133,7 @@ pub fn build_request_body(matches: &ArgMatches) -> Result<String, GwsError> {
 
 /// Extract the text content from a Vertex AI generateContent response.
 pub fn extract_text(response: &Value) -> Option<String> {
-    response
+    let text = response
         .get("candidates")?
         .as_array()?
         .first()?
@@ -142,9 +142,8 @@ pub fn extract_text(response: &Value) -> Option<String> {
         .as_array()?
         .iter()
         .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-        .collect::<Vec<_>>()
-        .first()
-        .map(|s| s.to_string())
+        .collect::<String>();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Extract the location from a full model resource name if present.
@@ -285,15 +284,15 @@ TIPS:
         &'a self,
         _doc: &'a crate::discovery::RestDescription,
         matches: &'a ArgMatches,
-        _sanitize_config: &'a super::modelarmor::SanitizeConfig,
+        sanitize_config: &'a super::modelarmor::SanitizeConfig,
     ) -> Pin<Box<dyn Future<Output = Result<bool, GwsError>> + Send + 'a>> {
         Box::pin(async move {
             if let Some(sub) = matches.subcommand_matches("+generate") {
-                handle_generate(sub, false).await?;
+                handle_generate(sub, false, sanitize_config).await?;
                 return Ok(true);
             }
             if let Some(sub) = matches.subcommand_matches("+stream-generate") {
-                handle_generate(sub, true).await?;
+                handle_generate(sub, true, sanitize_config).await?;
                 return Ok(true);
             }
             Ok(false)
@@ -321,7 +320,7 @@ fn resolve_params(matches: &ArgMatches, stream: bool) -> Result<ResolvedParams, 
         .cloned()
         .or(location_from_model)
         .unwrap_or_else(|| DEFAULT_LOCATION.to_string());
-    let location_validated = crate::validate::validate_resource_name(&location)?;
+    let location_validated = crate::validate::validate_api_identifier(&location)?;
 
     let publisher = matches
         .get_one::<String>("publisher")
@@ -343,7 +342,11 @@ fn resolve_params(matches: &ArgMatches, stream: bool) -> Result<ResolvedParams, 
     })
 }
 
-async fn handle_generate(matches: &ArgMatches, stream: bool) -> Result<(), GwsError> {
+async fn handle_generate(
+    matches: &ArgMatches,
+    stream: bool,
+    sanitize_config: &super::modelarmor::SanitizeConfig,
+) -> Result<(), GwsError> {
     let params = resolve_params(matches, stream)?;
     let raw_output = matches.get_flag("raw");
 
@@ -384,15 +387,16 @@ async fn handle_generate(matches: &ArgMatches, stream: bool) -> Result<(), GwsEr
     }
 
     if stream {
-        handle_stream_response(response, raw_output).await
+        handle_stream_response(response, raw_output, sanitize_config).await
     } else {
-        handle_unary_response(response, raw_output).await
+        handle_unary_response(response, raw_output, sanitize_config).await
     }
 }
 
 async fn handle_unary_response(
     response: reqwest::Response,
     raw: bool,
+    sanitize_config: &super::modelarmor::SanitizeConfig,
 ) -> Result<(), GwsError> {
     let text = response
         .text()
@@ -408,6 +412,36 @@ async fn handle_unary_response(
         serde_json::from_str(&text).context("Failed to parse Vertex AI response")?;
 
     if let Some(content) = extract_text(&json) {
+        if let Some(ref template) = sanitize_config.template {
+            match super::modelarmor::sanitize_text(template, &content).await {
+                Ok(result) if result.filter_match_state == "MATCH_FOUND" => {
+                    match sanitize_config.mode {
+                        super::modelarmor::SanitizeMode::Block => {
+                            eprintln!(
+                                "\x1b[31m[BLOCKED]\x1b[0m Vertex AI response blocked by Model Armor (match found)"
+                            );
+                            std::process::exit(1);
+                        }
+                        super::modelarmor::SanitizeMode::Warn => {
+                            eprintln!(
+                                "\x1b[33m[WARNING]\x1b[0m Model Armor match found in Vertex AI response"
+                            );
+                            let mut output = json.clone();
+                            output["_sanitization"] = serde_json::json!({
+                                "filterMatchState": result.filter_match_state,
+                                "filterResults": result.filter_results,
+                            });
+                            println!("{}", serde_json::to_string_pretty(&output).unwrap_or(text));
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("\x1b[33m[WARNING]\x1b[0m Model Armor sanitization failed: {e}");
+                }
+                _ => {}
+            }
+        }
         println!("{content}");
     } else {
         println!("{}", serde_json::to_string_pretty(&json).unwrap_or(text));
@@ -419,9 +453,11 @@ async fn handle_unary_response(
 async fn handle_stream_response(
     response: reqwest::Response,
     raw: bool,
+    sanitize_config: &super::modelarmor::SanitizeConfig,
 ) -> Result<(), GwsError> {
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
+    let mut accumulated_text = String::new();
     let stdout = std::io::stdout();
     let mut handle = stdout.lock();
 
@@ -445,13 +481,13 @@ async fn handle_stream_response(
                     if raw {
                         let _ = writeln!(handle, "{}", serde_json::to_string(&event_json).unwrap_or_default());
                     } else if let Some(content) = extract_text(&event_json) {
+                        accumulated_text.push_str(&content);
                         let _ = write!(handle, "{content}");
                         let _ = handle.flush();
                     }
                     buffer = buffer[data_start + 6 + line_end..].to_string();
                 }
                 Err(_) => {
-                    // Incomplete JSON — wait for more data
                     break;
                 }
             }
@@ -460,6 +496,32 @@ async fn handle_stream_response(
 
     if !raw {
         let _ = writeln!(handle);
+    }
+
+    if !raw && !accumulated_text.is_empty() {
+        if let Some(ref template) = sanitize_config.template {
+            match super::modelarmor::sanitize_text(template, &accumulated_text).await {
+                Ok(result) if result.filter_match_state == "MATCH_FOUND" => {
+                    match sanitize_config.mode {
+                        super::modelarmor::SanitizeMode::Block => {
+                            eprintln!(
+                                "\x1b[31m[BLOCKED]\x1b[0m Vertex AI streamed response blocked by Model Armor (match found)"
+                            );
+                            std::process::exit(1);
+                        }
+                        super::modelarmor::SanitizeMode::Warn => {
+                            eprintln!(
+                                "\x1b[33m[WARNING]\x1b[0m Model Armor match found in Vertex AI streamed response"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("\x1b[33m[WARNING]\x1b[0m Model Armor sanitization failed: {e}");
+                }
+                _ => {}
+            }
+        }
     }
 
     Ok(())
@@ -759,5 +821,64 @@ mod tests {
             .try_get_matches_from(["test", "--project", "../etc"])
             .unwrap();
         assert!(resolve_project(&matches).is_err());
+    }
+
+    #[test]
+    fn test_extract_text_multiple_parts() {
+        let resp = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "First part. "},
+                        {"text": "Second part."}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_text(&resp),
+            Some("First part. Second part.".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_text_mixed_parts() {
+        let resp = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Hello "},
+                        {"functionCall": {"name": "fn"}},
+                        {"text": "World"}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(extract_text(&resp), Some("Hello World".to_string()));
+    }
+
+    #[test]
+    fn test_location_rejects_ssrf_slash() {
+        assert!(
+            crate::validate::validate_api_identifier("attacker.com/").is_err(),
+            "location with slash must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_location_rejects_ssrf_host_injection() {
+        assert!(
+            crate::validate::validate_api_identifier("attacker.com/foo").is_err(),
+            "location with slash must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_location_accepts_valid_region() {
+        assert!(crate::validate::validate_api_identifier("us-central1").is_ok());
+        assert!(crate::validate::validate_api_identifier("europe-west4").is_ok());
+        assert!(crate::validate::validate_api_identifier("asia-east1").is_ok());
     }
 }
